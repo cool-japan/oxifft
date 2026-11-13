@@ -64,4 +64,4 @@ Committed baselines under `benches/baselines/` only change via
 
 ## License
 
-Apache-2.0 — Copyright COOLJAPAN OU (Team Kitasan)
+Apache-2.0 — Copyright COOLJAPAN OU (Team KitaSan)

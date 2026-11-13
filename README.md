@@ -463,7 +463,7 @@ full quickstart.
 
 ## Sponsorship
 
-OxiFFT is developed and maintained by **COOLJAPAN OU (Team Kitasan)**.
+OxiFFT is developed and maintained by **COOLJAPAN OU (Team KitaSan)**.
 
 If you find OxiFFT useful, please consider sponsoring the project to support continued development of the Pure Rust ecosystem.
 

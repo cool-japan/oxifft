@@ -162,4 +162,4 @@ Following FFTW's approach:
 
 ## License
 
-Apache-2.0 — Copyright (c) 2026 COOLJAPAN OU (Team Kitasan)
+Apache-2.0 — Copyright (c) 2026 COOLJAPAN OU (Team KitaSan)
