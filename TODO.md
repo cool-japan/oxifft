@@ -1276,6 +1276,298 @@ None. This is the stable release.
 - [ ] Approximate FFT with configurable accuracy/speed tradeoff
 - [ ] Distributed FFT over network (beyond MPI)
 - [ ] Hardware-specific codelet auto-generation (profile at build time)
+- [ ] √log N Fourier-exponent research track (preprint 2026-11-24) — see "Research Track" below and `docs/design_logarithmic_exponent.md`
+
+---
+
+## Research Track — √log N Fourier exponent (preprint 2026-11-24)
+
+**Design:** `docs/design_logarithmic_exponent.md`. Read it first; every item below points to one of
+its sections. All items were planned on 2026-11-27.
+
+**Source:** *The logarithmic exponent of finite Fourier transforms* (OpenAI, preprint dated
+2026-11-24, not peer-reviewed). It claims `c·N·√log N ≤ C_K(F_N) ≤ C_ε·N·(1 + log N)^{1/2+ε}`
+binary linear gates for every finite abelian Fourier transform, per sample even for batches,
+with the same exponent for formal polynomial multiplication over every field.
+
+**Ground rules:**
+
+- **This is not a performance project.** The upper-bound algorithm is galactic (design §3). Its
+  stage-count saving needs `m ≥ 2049` commuting queries, and a single recursion level needs arrays
+  of at least `2^4098` entries. The production FFT path is not touched.
+- **Phase 0** ships practical by-products in `oxifft`, which are useful even if the paper is wrong.
+- **Phases 1, 1b and 2** build an exact-arithmetic research reference in `oxifft-research`
+  (`publish = false`).
+- **Part I** (the lower bound) is documentation only; it is recorded in the design doc.
+- No README or CHANGELOG claims about "√log N" or a "faster FFT" (design D6).
+- Run a Patent-Free check before any paper-derived code leaves `oxifft-research` (design D7).
+- The golden values in design §9 were verified in exact arithmetic on 2026-11-27, and
+  `scripts/research/` re-runs that verification. Rust tests must reproduce them bit for bit.
+- Every item must have zero warnings, no `unwrap()` or `expect()` outside tests, no file over
+  2000 lines, and a clean `cargo deny check bans` (design §10). New `oxifft` code must also pass
+  `cargo check -p oxifft --no-default-features`.
+
+- [x] **sqrtlog-design-doc** (2026-11-27): `docs/design_logarithmic_exponent.md` written.
+      It covers the theory recap (Part I lives here, documentation only), why this does not make
+      OxiFFT faster (with numbers), architecture decisions D1–D7, and golden tests T1–T9, all
+      verified mod p.
+- [x] **sqrtlog-reference-scripts** (2026-11-28): the exact-arithmetic checks behind design §3.1
+      and §9 are in `scripts/research/`. `sqrtlog_proto.py` covers T1–T6, T9 and the §3.1 table;
+      `lemma62_wht_check.py` covers T7 and T8.
+  - Python ≥ 3.8, standard library only, not run by CI.
+  - They assert every value the design doc cites and fail with exit status 1 on any mismatch,
+    even under `python3 -O`.
+  - Re-run both after any change to design §3.1 or §9 (`scripts/research/README.md`).
+
+### Phase 0 — Practical by-products in `oxifft` (design §6)
+
+- [ ] **wht-core**: a new `oxifft::wht` module with a natural-order WHT.
+  - **Goal:** an in-place radix-2 add/sub network (`N log₂ N` ops) for `f32`, `f64`, generic
+    `T: Float` and `Complex<T>`, plus an exact `wht_mod(&mut [u64], p)`. API: `WhtPlan::new`,
+    `execute`, `execute_complex`, and `fwht`. Errors use a typed `#[non_exhaustive] WhtError`; a
+    bad length returns an error, never a panic.
+  - **Files:** `oxifft/src/wht/{mod.rs,plan.rs,kernels.rs,tests.rs}`, and `oxifft/src/lib.rs`
+    (`pub mod wht;`).
+  - **Tests:**
+    - Compare against a dense ±1 matrix for `N ≤ 1024`: bit-exact mod p, and within
+      `(k+1)·ε·Σ|x|` for floats.
+    - Check `H(Hx) = N·x`.
+    - The build is clean with `--no-default-features`, both on the host and on
+      `thumbv7em-none-eabihf`.
+- [ ] **wht-order-scale**: sequency and dyadic orderings, and scaling modes.
+  - **Goal:** `WhtOrder::{Natural, Sequency, Dyadic}`, using a cached permutation (sequency `s`
+    maps to natural row `bitrev(gray(s))`, Paley `p` maps to `bitrev(p)`), and
+    `WhtScale::{None, Orthonormal, ByN}`. For even `k`, `Orthonormal` scales by an exact
+    `2^{−k/2}`; odd `k` adds one `1/√2`.
+  - **Files:** `oxifft/src/wht/{order.rs,plan.rs}`
+  - **Tests:**
+    - Golden T8 for `N = 2..32`: each sequency row has exactly `s` sign changes, and each Paley
+      row equals its Rademacher product.
+    - Parseval holds for `Orthonormal`.
+    - `ByN` applied after `None` is the identity.
+- [ ] **wht-batch-parallel**: batched execution and threading.
+  - **Goal:**
+    - `execute_batch(data, howmany, dist)`, with a batch-interleaved fast path for small `N`.
+    - Cache-blocked, fused stages. The stages commute, so their order is free.
+    - Parallel blocks behind the `threading` feature, using the `ParallelConfig` thresholds.
+  - **Files:** `oxifft/src/wht/{batch.rs,kernels.rs}`
+  - **Tests:**
+    - A batch matches a loop of single transforms.
+    - Blocked and parallel paths match the scalar reference within tolerance, and are bit-exact
+      mod p.
+    - `scripts/feature_matrix_sweep.sh` stays green.
+- [ ] **wht-simd**: SIMD kernels built on `simd::traits::SimdVector`.
+  - **Goal:**
+    - Bits `≥ log₂(LANES)` use vertical vector add/sub.
+    - `SimdVector` has no shuffles, so the low bits run as a scalar in-cache pre-pass or use the
+      batch-interleaved layout.
+    - `unsafe` is limited to `SimdVector` load/store calls with `SAFETY:` comments; no new raw
+      intrinsics.
+  - **Files:** `oxifft/src/wht/simd.rs`
+  - **Tests:**
+    - SIMD matches scalar within `(k+1)·ε·Σ|x|` for `N = 2..2^20`, in `f32` and `f64`.
+    - The scalar fallback is used when no SIMD tier is available.
+- [ ] **wht-xor-conv**: dyadic (XOR) convolution.
+  - **Goal:** `xor_convolve` (float) and `xor_convolve_mod` (exact), computing
+    `(a ⊛ b)[k] = Σ_{i⊕j=k} a_i b_j = N^{-1}·H(Ha ⊙ Hb)`.
+  - **Files:** `oxifft/src/wht/conv.rs`
+  - **Tests:**
+    - Compare against an `O(N²)` brute force: exact mod p, within tolerance for floats.
+    - Mismatched lengths return an error.
+- [ ] **wht-bench-docs**: benchmark, example and documentation.
+  - **Goal:**
+    - An `oxifft-bench` WHT bench (`N = 2^4..2^24`, `f32`/`f64`, batched small `N`), compared
+      against `PlanND` with dims `[2; k]` (complex) and against a naive version.
+    - `examples/wht.rs`.
+    - A README feature entry and a CHANGELOG *Unreleased* entry.
+    - Rustdoc noting that the ℓ-ary (Chrestenson) transform over ℂ is already available as
+      `PlanND` with dims `[ℓ; k]`.
+  - **Files:** `oxifft-bench/benches/wht.rs`, `oxifft-bench/Cargo.toml`,
+    `oxifft/examples/wht.rs`, `README.md`, `CHANGELOG.md`
+  - **Tests:** `cargo test --doc --all-features` passes, and
+    `cargo bench -p oxifft-bench --no-run` compiles.
+- [ ] **toeplitz-helpers**: Toeplitz matrix–vector products (design §6.3).
+  - **Goal:**
+    - `conv::toeplitz_matvec(first_col, first_row, x)` for real and complex data. It returns an
+      error if `first_col[0] != first_row[0]`.
+    - `conv::{lower,upper}_toeplitz_matvec`.
+    - An exact `ntt::toeplitz_matvec_mod`, built on `ntt_convolve`.
+  - **Files:** `oxifft/src/conv/toeplitz.rs` (re-exported from `conv`), `oxifft/src/ntt/toeplitz.rs`
+  - **Tests:**
+    - Compare against a dense mat-vec for random `m×n` with `m ≠ n`, `1×1` and empty inputs.
+    - The mod-p path is bit-exact.
+- [ ] **iczt-exact**: exact geometric evaluation and interpolation (Lemma 6.2, design §6.2).
+  - **Goal:**
+    - Add `ntt::geometric_evaluate(coeffs, q, p)` and `ntt::geometric_interpolate(values, q, p)`.
+    - Use the factorisation
+      `V⁻¹ = D_H⁻¹·(T⁻¹)ᵀ·diag((−1)^i q^{−C(i,2)} H_i)·T⁻¹·D_H⁻¹`, where `T⁻¹` is the explicit
+      lower Toeplitz matrix with entries `t'_k = (−1)^k q^{C(k,2)}/H_k`.
+    - Return an error if `q^k = 1` for some `1 ≤ k < N`.
+  - **Files:** `oxifft/src/ntt/geometric.rs`, `oxifft/src/ntt/mod.rs`
+  - **Tests:**
+    - Golden T7: `N = 1..16`, for generic `q` and for a primitive `N`-th root; `V·V⁻¹ = I`, and
+      the round trip is bit-exact.
+    - Round trip for `N ≤ 4096`.
+    - Coincident nodes return an error.
+- [ ] **iczt-float**: `IcztPlan<T: Float>`, the square inverse CZT (design §6.2).
+  - **Goal:**
+    - Compute `x = diag(A^n)·V_N(W)⁻¹·X` with one precomputed Toeplitz kernel, which costs
+      4 FFTs of length `≥ 2N−1` per execute.
+    - Add `CztError::{NonSquare, NodesNotDistinct { k }, NonFinite}`. These are additive, since
+      the enum is `#[non_exhaustive]`.
+    - Rustdoc documents the inherent ill-conditioning: `|W| ≠ 1`, and narrow zoom bands.
+  - **Files:** `oxifft/src/chirp_z/{iczt.rs,mod.rs}`, `oxifft/examples/iczt.rs`
+  - **Tests:**
+    - CZT followed by ICZT round-trips on unit-circle contours: the DFT case (checked against the
+      `Plan` inverse FFT) and moderate zooms.
+    - Compare against a dense Vandermonde solve for `N ≤ 64`.
+    - Error paths.
+    - `IcztPlan<F128>` under `f128-support`: verify that it compiles and that it is more accurate
+      on an ill-conditioned contour.
+- [ ] **toeplitz-solve** (optional): `conv::lower_toeplitz_solve` via a power-series inverse
+      (Newton iteration, `O(n log n)`).
+  - **Tests:** Compare against a dense triangular solve; a zero diagonal returns an error.
+
+### Phase 1 — Exact reference of Part II in `oxifft-research` (design §7)
+
+- [ ] **rs-crate-scaffold**: create the `oxifft-research` crate.
+  - **Goal:**
+    - Add the crate to the workspace `members` and `default-members`.
+    - Manifest: `publish = false`, `#![forbid(unsafe_code)]`, dependency
+      `oxifft.workspace = true`, dev-dependency `proptest.workspace = true`.
+    - Add `field.rs`, built on `oxifft::ntt::{mod_mul, mod_pow, mod_inv, is_prime, primitive_root}`.
+      It provides roots of unity of any order `r | p−1`, `find_prime(divisor, min_bits)`, and a
+      small dense solver mod p.
+  - **Files:** `Cargo.toml` (workspace), `oxifft-research/{Cargo.toml,src/lib.rs,src/field.rs}`
+  - **Tests:**
+    - Root orders are exact for 998244353 and Goldilocks.
+    - Every `find_prime` result is prime and `≡ 1 (mod divisor)`.
+    - `cargo deny check bans` is clean.
+- [ ] **rs-golden-data**: encode the expectations of design §9 (T1–T6 and T9) as constants in
+      `mod expected` inside `oxifft-research/tests/golden.rs`, *before* any component lands.
+  - That file is the single golden test target. Each component item below appends its tests
+    there, against these constants. Do not use `todo!()` stubs.
+  - The T4/T5 explicit-kernel checks must iterate over non-zero inputs only (`O(n·nnz)`); a dense
+    loop at `n = 3^10` is far too slow for the default gates.
+  - Take the values from design §9. The `EXPECTED_*` constants in
+    `scripts/research/sqrtlog_proto.py` hold the same numbers, and its predictor, pencil and
+    repair code is a readable reference to port from.
+- [ ] **rs-params**: the §4.1/§5 parameter calculator and `bin/sqrtlog_params`.
+  - **Goal:** compute `r`, `B`, `[u,v]`, `D_pred`, `b`, `(ℓ+2)b`, the break-even `m`, the first
+    non-trivial window, the Hoeffding check, and lower bounds on `A` and `log N`. Constants that
+    the paper leaves unspecified are reported as unspecified.
+  - **Files:** `oxifft-research/src/params.rs`, `oxifft-research/src/bin/sqrtlog_params.rs`
+  - **Tests:**
+    - Golden T9 for `ℓ = 2`: the first non-trivial window is at `m = 60`, with `r = 7`, `B = 29`,
+      `[1,59]` and `D_pred = 58`. The break-even is `m = 2049` (and holds for every
+      `m ≥ 4097`).
+    - Golden T9 for `ℓ = 3`: `32806` and `98416`.
+    - The output reproduces the design §3.1 table, which `scripts/research/sqrtlog_proto.py`
+      also asserts.
+- [ ] **rs-circuit-ir**: the linear-circuit IR (design §7.3).
+  - **Goal:**
+    - `LinearCircuit<E>`: gates `a·u + b·v`; scaled outputs are free.
+    - Counts: `gates`, `depth`, `pm1_gates`, `general_gates`, adds/muls.
+    - Operations: `eval` (mod p, `f64`, `Complex<f64>`), `dense_matrix`, `verify_random`,
+      `transpose`, `compose`, `direct_sum`, `tensor`.
+  - **Files:** `oxifft-research/src/circuit/{mod.rs,ops.rs,count.rs}`
+  - **Tests:**
+    - Composition and transposition algebra agree with dense matrices on random small circuits.
+    - `direct_sum` of `J` blocks has `J` times the gates.
+- [ ] **rs-circuit-builders**: circuit builders for the radix-2 DFT (over `F_p` and ℂ), the WHT,
+      and the radix-ℓ tensor transform.
+  - **Files:** `oxifft-research/src/circuit/builders.rs`
+  - **Tests:**
+    - The radix-2 DFT_N and WHT_N circuits have exactly `N·log₂ N` gates, and the WHT's are
+      all ±1.
+    - Dense-matrix equality for `N ≤ 64`, and `verify_random` for `N ≤ 2^16`.
+- [ ] **rs-circuit-codegen-bridge** (optional): convert an
+      `oxifft-codegen-impl::symbolic::Program` into a `LinearCircuit<f64>` whenever every `Mul`
+      has a constant operand, and report paper-model counts for the existing codelets.
+- [ ] **rs-chrestenson**: the exact `S = D_ℓ^{⊗k}` over `F_p`. For `ℓ = 2` it delegates to
+      `oxifft::wht::wht_mod`.
+  - **Depends:** wht-core
+  - **Files:** `oxifft-research/src/chrestenson.rs`
+  - **Tests:** `S⁻¹S = I`, and agreement with the dense `ℓ^k` matrix for `ℓ ∈ {2,3,5}` and
+    small `k`.
+- [ ] **rs-queries**: the `QuerySystem` trait, `TranslationQueries` and `QuadraticQueries` (§5.1).
+  - **Files:** `oxifft-research/src/queries.rs`
+  - **Tests:**
+    - Multipliers agree with `S` (translation by `v` gives `ζ^{⟨v,ν⟩}`).
+    - Golden T4/T5 kernel identity: `∏Q_j = ℓ^{−df}·phases·D_ℓ^{⊗Af}·half-swap`.
+    - The constructor returns an error when `d > m` and `m ≢ 1 (mod ℓ)`.
+- [ ] **rs-predictor**: Lemma 4.2 (design §7.6).
+  - **Goal:**
+    - Windows, from the paper's parameters or an explicit `[u,v]`.
+    - The `P_β` construction.
+    - Three backends: a scalar `multiplier`, a direct operator product, and a monomial
+      expansion. The direct product is **correct but not cost-faithful**; never report its
+      counts as the paper's cost.
+  - **Files:** `oxifft-research/src/predictor.rs`
+  - **Tests:**
+    - The T1 monomials: `P_000 = −(Q₁+Q₂+Q₃)`.
+    - `P_β(k) = ζ^{Σk_j}` whenever `c ∈ [u,v]`: exhaustive for `m ≤ 8` and `ℓ ∈ {2,3}`, sampled
+      beyond that.
+    - The number of bad shifts is the same at every frequency `ν`.
+- [ ] **rs-pencil**: Lemma 4.3 (design §7.7).
+  - **Goal:** pad each monomial to `b` factors, build `S_i` and `Z`, and apply one pencil stage
+    to the whole batch. Count stages per batch, not per block.
+  - **Files:** `oxifft-research/src/pencil.rs`
+  - **Tests:**
+    - Golden T6: `L^b = p·I` for `(ℓ=2, b=4, h=4)` and `(ℓ=3, b=3, h=4)`.
+    - The T1 pencil backend uses `(ℓ+2)·b = 8` batch-level stages.
+- [ ] **rs-repair**: Lemma 4.4 (design §7.8).
+  - **Goal:**
+    - Vandermonde checks.
+    - A spectral table per frequency: recover `e_J`, compute `D_z = (g − z)/(y − z)²`, and take
+      the right inverse for `a`.
+    - Output `g(P)X − PZ + FZ`.
+  - **Files:** `oxifft-research/src/repair.rs`
+  - **Tests:**
+    - Exactly `ℓ+2` predictor applications and `4s` row conversions.
+    - Exact output on T1 (both backends), T2 and T3.
+    - The repaired rows differ from plain `PX` exactly on `J(ν)`.
+- [ ] **rs-theorem41**: the end-to-end program with counters (design §7.9).
+  - **Files:** `oxifft-research/src/theorem41.rs`
+  - **Tests:**
+    - Golden T1–T4 are exact end to end.
+    - The counter report matches design §9: predictor applications, batch-level pencil stages,
+      query applications, conversions and table width.
+- [ ] **rs-phase1-report**: record the measured counts for T1–T4 in design §3 and §9, adding
+      circuit-IR gate counts where available. **Phase 1 is done** when every golden test is
+      green.
+
+### Phase 1b — Sharing, recursion and stability (stretch; design §8.1)
+
+- [ ] **rs-gram-hamming**: build `Γ(v,w) = 1 − Δ(v,w)^{ℓ−1}` over `F_ℓ` on `{0..q−1}^L`, find
+      its rank `D_aux`, and take the radical quotient to get vectors `d_v` with
+      `⟨d_v, d_w⟩ = Γ(v,w)`.
+  - **Tests:** the Gram identity is exact, and the rank follows the `O(q^{ℓ−1})` trend for small
+    `(ℓ, q, L)`.
+- [ ] **rs-rectangles**: decompose the identity into charged and free rectangles via
+      `p(k) = ∏_{h=1}^{t}(1 − k/(ℓh))` with `t = ⌊L/ℓ⌋`, and check the operator identity (5.1).
+  - **Tests:** the rectangles sum to the identity (`q = 2`, small `L`), and `Γ|_{I×J} = 0` on
+    the free rectangles.
+- [ ] **rs-endpoint-transforms**: the §5.3 partial transforms along `H` and `H^⊥` at toy sizes,
+      and the (5.2)/(5.3) accounting added to `rs-params`.
+- [ ] **rs-dyadic-stability**: the Prop 5.2 experiment. Run the normalized binary template in
+      `f64` and `F128`, and measure how the error grows with `k`. This is purely empirical: the
+      paper does not specify `B`.
+
+### Phase 2 — Fields and Part III toys (speculative; starts only after Phase 1 is done; design §8.2)
+
+- [ ] **rs-field-trait**: a `FieldElem` trait with an `F_p` implementation, plus extension
+      fields `F_{p^e} = F_p[X]/(f)` using the reversed-quotient reduction of Lemma 7.2.
+- [ ] **ntt-fp2-eval**: evaluate an NTT over `F_{p²}`. For example, with `p = 2⁶¹−1`,
+      `p²−1 = 2⁶²·(2⁶⁰−1)`. Move it into `oxifft::ntt` only if benchmarks justify it.
+- [ ] **rs-binomial-coords**: Lemma 7.3, `E[x]/(x^p−1) ≅ E × E[Y]/(Y^{p−1}−λ)` (`p = 3` gives
+      `E[Y]/(Y²+3)`), with an exact round trip.
+- [ ] **rs-deformation**: Lemma 7.4, one deformation parameter for all axes; exact toy
+      multiplication in a binomial block.
+- [ ] **rs-words**: Lemmas 6.1, 6.3 and 6.4 (shear tensor powers, occupied workspace, register
+      borrowing) as circuit words in the IR, with measured gate counts.
+- [ ] **rs-geometric-grids**: a Theorem 8.1 toy (tensor products of geometric
+      evaluation/Toeplitz factors), reusing `iczt-exact`.
 
 ---
 

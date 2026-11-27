@@ -26,3 +26,6 @@ rustc-ice-*.txt
 **/pkg_node/
 
 target
+
+# Python bytecode (scripts/research/)
+__pycache__/
